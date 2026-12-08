@@ -1,42 +1,68 @@
+from functools import partial
 from math import sqrt
 from typing import Any, Callable, List, NamedTuple, Optional, Tuple, Union
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.custom_derivatives import SymbolicZero
 
 import e3nn_jax as e3nn
 from e3nn_jax import Irreps, IrrepsArray, config
 from e3nn_jax._src.utils.sum_tensors import sum_tensors
 from e3nn_jax._src.utils.dtype import get_pytree_dtype
 
-# Channel mixing for one irrep, ``out[w, i] = sum_u W[u, w] x[u, i]``, applied to a
-# batch of ``n`` samples. With the mul-major layout XLA lowers the einsum to one GEMM
-# over ``(u, n * i)`` and needs a layout transpose on the way in and on the way out,
-# which costs more than the GEMM itself. Multiplying the flattened ``(n, u * i)`` input
-# by ``kron(W, I_i)`` is a single transpose-free GEMM with ``i``x the FLOPs; that is a
-# win while the GEMM stays memory-bound (``u * i`` small) and the batch is large enough
-# to amortise building the ``(u * i, w * i)`` matrix. Thresholds were measured on an
-# Ada laptop GPU (``benchmarks.paired``, linear_flax/* and tp_then_linear): 1.1-1.9x,
-# with no change in temporary memory. It is not used on CPU, where the einsum has no
-# layout problem (and where it keeps results bit-identical).
-_KRON_MAX_DIM = 512  # max u * i for the kron form
-_KRON_MIN_BATCH = 8  # min batch size, in units of u * i
+# Channel mixing for one irrep: ``out[w, i] = sum_u W[u, w] x[u, i]`` for each sample,
+# with ``W`` shared by all the samples the caller vmaps over.
+#
+# In the mul-major layout ``(n, u, i)`` the contracted axis ``u`` sits between the
+# batch axis and the irrep axis. A plain einsum makes XLA transpose ``x`` to put ``u``
+# last, and transpose the result back, which costs more than the GEMM itself.
+# Instead, the value is computed as a dot with ``i`` as a *batch* dimension, which XLA
+# lowers to one kernel that reads ``x`` in place. The same holds for its transpose,
+# which gives the gradient with respect to ``x``.
+#
+# The gradient with respect to ``W`` is the one place where that form is slow (it
+# becomes a batched GEMM over ``i`` with transposed operands), while the plain einsum
+# does well there. A custom JVP therefore writes the ``W`` tangent as the einsum.
+# Forward mode, higher derivatives and vmap all keep working, and undifferentiated
+# inputs cost nothing (``symbolic_zeros``).
+#
+# The dot needs ``W`` broadcast to ``(i, u, w)``, so it is only used when the batch is
+# large compared to that: at least ``_MIN_BATCH_PER_OUTPUT * w * i`` samples.
+# Otherwise, and on CPU where the einsum has no layout problem, the einsum is used.
+_MIN_BATCH_PER_OUTPUT = 8
 
 
-def _mix_channels(w: jax.Array, x: jax.Array, batch_size: int) -> jax.Array:
-    """``einsum("uw,ui->wi", w, x)`` for one sample; the caller vmaps over ``batch_size``."""
-    mul_in, d = x.shape
-    n = mul_in * d
-    if (
-        d > 1
-        and n <= _KRON_MAX_DIM
-        and batch_size >= _KRON_MIN_BATCH * n
-        and jax.default_backend() != "cpu"
-    ):
-        k = jnp.kron(w, jnp.eye(d, dtype=w.dtype))  # (u * d, w * d)
-        return (x.reshape(n) @ k).reshape(w.shape[1], d)
+def _mix_channels_einsum(w: jax.Array, x: jax.Array) -> jax.Array:
     return jnp.einsum("uw,ui->wi", w, x)
+
+
+def _mix_channels_dot(w: jax.Array, x: jax.Array) -> jax.Array:
+    """``_mix_channels_einsum`` as a dot with the irrep axis ``i`` as batch axis."""
+    d = x.shape[1]
+    w_per_i = jnp.broadcast_to(w, (d,) + w.shape)  # (i, u, w)
+    out = jax.lax.dot_general(x, w_per_i, (((0,), (1,)), ((1,), (0,))))  # (i, w)
+    return out.T
+
+
+@jax.custom_jvp
+def _mix_channels(w: jax.Array, x: jax.Array) -> jax.Array:
+    """``_mix_channels_einsum`` for one sample, for a ``w`` shared across the batch."""
+    return _mix_channels_dot(w, x)
+
+
+@partial(_mix_channels.defjvp, symbolic_zeros=True)
+def _mix_channels_jvp(primals, tangents):
+    w, x = primals
+    dw, dx = tangents
+    terms = []
+    if not isinstance(dx, SymbolicZero):
+        terms.append(_mix_channels_dot(w, dx))
+    if not isinstance(dw, SymbolicZero):
+        terms.append(_mix_channels_einsum(dw, x))
+    out = _mix_channels(w, x)
+    return out, sum(terms) if terms else jnp.zeros_like(out)
 
 
 class Instruction(NamedTuple):
@@ -203,8 +229,9 @@ class FunctionalLinear:
         input: IrrepsArray,
         batch_size: int,
     ) -> IrrepsArray:
-        """``__call__`` for one sample; ``batch_size`` is the number of samples the
-        caller vmaps over (0 if unknown), used to pick the contraction strategy."""
+        """``__call__`` for one sample. ``batch_size`` is the number of samples that
+        the caller vmaps over with the same ``ws`` (0 if unknown), used to pick the
+        channel mixing strategy."""
         input = input.rechunk(self.irreps_in)
         if input.ndim != 1:
             raise ValueError(
@@ -214,6 +241,15 @@ class FunctionalLinear:
         if not isinstance(ws, list):
             ws = self.split_weights(ws)
 
+        def mix_channels(w, x):
+            mul_out, d = w.shape[1], x.shape[1]
+            if (
+                batch_size >= _MIN_BATCH_PER_OUTPUT * mul_out * d
+                and jax.default_backend() != "cpu"
+            ):
+                return _mix_channels(w, x)
+            return _mix_channels_einsum(w, x)
+
         paths = [
             (
                 ins.path_weight * w
@@ -221,8 +257,7 @@ class FunctionalLinear:
                 else (
                     None
                     if input.chunks[ins.i_in] is None
-                    else ins.path_weight
-                    * _mix_channels(w, input.chunks[ins.i_in], batch_size)
+                    else ins.path_weight * mix_channels(w, input.chunks[ins.i_in])
                 )
             )
             for ins, w in zip(self.instructions, ws)
